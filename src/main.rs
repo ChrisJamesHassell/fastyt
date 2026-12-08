@@ -2,15 +2,18 @@
 
 mod diagnose;
 mod icon;
+mod library;
 mod player;
 mod theme;
 mod thumbs;
 mod yt;
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, LayerId, Margin, Order, Pos2, Rect,
-    Response, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, text::LayoutJob, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, LayerId, Margin, Order, Popup,
+    PopupCloseBehavior, Pos2, Rect, Response, Sense, Shadow, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2,
+    text::LayoutJob, vec2,
 };
+use library::{Library, Playlist};
 use player::{Control, Player};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -23,6 +26,9 @@ const THUMB_RADIUS: u8 = 12;
 const TOAST_FOR: Duration = Duration::from_millis(2600);
 const PLAYER_BAR_H: f32 = 92.0;
 const RESTART_INSTEAD_OF_PREV: f64 = 3.0;
+const SIDEBAR_W: f32 = 232.0;
+const ROW_H: f32 = 64.0;
+const CONFIRM_DELETE_FOR: Duration = Duration::from_secs(3);
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
@@ -60,6 +66,22 @@ enum Phase {
 
 type Inbox = Arc<Mutex<Option<(u64, Result<Vec<Video>, String>)>>>;
 
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Search,
+    Playlist(usize),
+}
+
+enum AddTarget {
+    Existing(usize),
+    New(String),
+}
+
+struct TrackDrag {
+    playlist: usize,
+    index: usize,
+}
+
 struct App {
     tools: Tools,
     query: String,
@@ -79,10 +101,19 @@ struct App {
     now_playing: Option<Video>,
     seek_drag: Option<f64>,
     muted_from: Option<f64>,
+    library: Library,
+    view: View,
+    queue_playlist: Option<usize>,
+    list_selected: Option<usize>,
+    new_playlist_name: String,
+    renaming: Option<String>,
+    focus_rename: bool,
+    confirm_delete: Option<Instant>,
 }
 
 impl App {
     fn new() -> Self {
+        let (library, load_error) = Library::open();
         Self {
             tools: Tools::discover(),
             query: String::new(),
@@ -95,13 +126,21 @@ impl App {
             generation: 0,
             inbox: Arc::default(),
             focus_search: true,
-            toast: None,
+            toast: load_error.map(|e| (e, Instant::now())),
             player: Player::new(),
             queue: Vec::new(),
             queue_pos: 0,
             now_playing: None,
             seek_drag: None,
             muted_from: None,
+            library,
+            view: View::Search,
+            queue_playlist: None,
+            list_selected: None,
+            new_playlist_name: String::new(),
+            renaming: None,
+            focus_rename: false,
+            confirm_delete: None,
         }
     }
 
@@ -114,10 +153,12 @@ impl App {
             let video = Video { title: link.to_owned(), id: String::new(), ..Default::default() };
             let link = link.to_owned();
             self.start_audio(vec![video], 0, Some(link), ctx);
+            self.queue_playlist = None;
             return;
         }
         self.generation += 1;
         let generation = self.generation;
+        self.view = View::Search;
         self.shown_query = query.clone();
         self.phase = Phase::Searching { started: Instant::now() };
         let (inbox, tools, ctx) = (self.inbox.clone(), self.tools.clone(), ctx.clone());
@@ -166,11 +207,93 @@ impl App {
         self.toast = Some((message, Instant::now()));
     }
 
+    /// Loads the song most likely to play next, so starting it is instant.
+    fn prefetch(&mut self) {
+        let next = if self.now_playing.is_some() {
+            self.queue.get(self.queue_pos + 1)
+        } else {
+            match self.view {
+                View::Playlist(p) => self.library.playlists[p].videos.first(),
+                View::Search if matches!(self.phase, Phase::Results { .. }) => self.videos.first(),
+                View::Search => None,
+            }
+        };
+        // Live streams move on while paused, so a preload would start behind the live edge.
+        let url = next.filter(|v| !v.id.is_empty() && !v.is_live()).map(Video::url);
+        self.player.preload(&self.tools, url.as_deref());
+    }
+
     fn play_index(&mut self, i: usize, ctx: &egui::Context) {
         if i < self.videos.len() {
             self.selected = Some(i);
             self.start_audio(self.videos.clone(), i, None, ctx);
+            self.queue_playlist = None;
         }
+    }
+
+    fn play_playlist(&mut self, p: usize, i: usize, ctx: &egui::Context) {
+        let videos = self.library.playlists[p].videos.clone();
+        if i < videos.len() {
+            self.list_selected = Some(i);
+            self.start_audio(videos, i, None, ctx);
+            self.queue_playlist = Some(p);
+        }
+    }
+
+    fn open_playlist(&mut self, p: usize) {
+        self.commit_rename();
+        self.view = View::Playlist(p);
+        self.list_selected = None;
+        self.confirm_delete = None;
+    }
+
+    fn commit_rename(&mut self) {
+        let (Some(name), View::Playlist(p)) = (self.renaming.take(), self.view) else { return };
+        let name = name.trim();
+        if !name.is_empty() {
+            self.library.playlists[p].name = name.to_owned();
+            self.library_changed();
+        }
+    }
+
+    fn add_to_playlist(&mut self, video: Video, target: AddTarget) {
+        let p = match target {
+            AddTarget::Existing(p) => p,
+            AddTarget::New(name) => {
+                self.library.playlists.push(Playlist { name, videos: Vec::new() });
+                self.library.playlists.len() - 1
+            }
+        };
+        let playlist = &mut self.library.playlists[p];
+        let verb = if playlist.add(&video) { "Added to" } else { "Already in" };
+        let message = format!("{verb} {}", playlist.name);
+        self.toast(message);
+        self.library_changed();
+    }
+
+    fn delete_playlist(&mut self, p: usize) {
+        self.library.playlists.remove(p);
+        self.queue_playlist = match self.queue_playlist {
+            Some(q) if q == p => None,
+            Some(q) if q > p => Some(q - 1),
+            q => q,
+        };
+        self.view = View::Search;
+        self.library_changed();
+    }
+
+    fn library_changed(&mut self) {
+        if let Err(e) = self.library.save() {
+            self.toast(format!("Couldn't save playlists: {e}"));
+        }
+        self.sync_queue();
+    }
+
+    /// Keeps autoplay following edits to the playlist that's playing.
+    fn sync_queue(&mut self) {
+        let (Some(p), Some(current)) = (self.queue_playlist, &self.now_playing) else { return };
+        (self.queue, self.queue_pos) =
+            follow_playlist(&self.queue, self.queue_pos, current, &self.library.playlists[p].videos);
     }
 
     fn start_audio(&mut self, queue: Vec<Video>, pos: usize, url: Option<String>, ctx: &egui::Context) {
@@ -219,6 +342,9 @@ impl App {
             }
             return;
         }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
         let (slash, ctrl_l, enter, left, right, up, down, space) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Slash),
@@ -236,6 +362,27 @@ impl App {
         }
         if space && self.now_playing.is_some() {
             self.player.send(Control::TogglePause);
+        }
+        if let View::Playlist(p) = self.view {
+            let n = self.library.playlists[p].videos.len();
+            if n == 0 {
+                return;
+            }
+            let next = if down {
+                Some(self.list_selected.map_or(0, |c| (c + 1).min(n - 1)))
+            } else if up {
+                Some(self.list_selected.map_or(0, |c| c.saturating_sub(1)))
+            } else {
+                None
+            };
+            if let Some(next) = next {
+                self.list_selected = Some(next);
+                self.scroll_to_selected = true;
+            }
+            if enter {
+                self.play_playlist(p, self.list_selected.unwrap_or(0), ctx);
+            }
+            return;
         }
         if self.videos.is_empty() || !matches!(self.phase, Phase::Results { .. }) {
             return;
@@ -337,6 +484,10 @@ impl App {
     }
 
     fn body(&mut self, ui: &mut Ui) {
+        if let View::Playlist(p) = self.view {
+            self.playlist_view(ui, p);
+            return;
+        }
         match &self.phase {
             Phase::Idle => self.hero(ui),
             Phase::Searching { .. } => skeleton_grid(ui),
@@ -434,6 +585,7 @@ impl App {
         let playing_id = self.now_playing.as_ref().map(|v| v.id.clone());
 
         let mut clicked = None;
+        let mut add = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(6.0);
             for (row, chunk) in self.videos.chunks(cols).enumerate() {
@@ -443,7 +595,16 @@ impl App {
                         let i = row * cols + col;
                         let selected = self.selected == Some(i);
                         let playing = playing_id.as_deref() == Some(video.id.as_str());
-                        let resp = video_card(ui, video, vec2(card_w, card_h), selected, playing);
+                        let (resp, add_button) = video_card(ui, video, vec2(card_w, card_h), selected, playing);
+                        let menus = [add_button.map(|b| Popup::menu(&b)), Some(Popup::context_menu(&resp))];
+                        for popup in menus.into_iter().flatten() {
+                            let shown = popup
+                                .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| add_menu(ui, &self.library.playlists, &mut self.new_playlist_name));
+                            if let Some(target) = shown.and_then(|r| r.inner) {
+                                add = Some((i, target));
+                            }
+                        }
                         if selected && self.scroll_to_selected {
                             ui.scroll_to_rect(resp.rect.expand(16.0), None);
                         }
@@ -460,8 +621,185 @@ impl App {
             ui.add_space(24.0);
         });
         self.scroll_to_selected = false;
+        if let Some((i, target)) = add {
+            self.add_to_playlist(self.videos[i].clone(), target);
+        }
         if let Some(i) = clicked {
             self.play_index(i, &ui.ctx().clone());
+        }
+    }
+
+    fn sidebar(&mut self, ui: &mut Ui) {
+        let w = ui.available_width();
+        ui.add_space(6.0);
+        if nav_row(ui, w, paint_search_icon, "Search", None, self.view == View::Search, false).clicked() {
+            self.commit_rename();
+            self.view = View::Search;
+        }
+        ui.add_space(18.0);
+
+        let (header, _) = ui.allocate_exact_size(vec2(w, 26.0), Sense::hover());
+        let painter = ui.painter().clone();
+        let label_pos = pos2(header.left() + 12.0, header.center().y);
+        painter.text(label_pos, Align2::LEFT_CENTER, "PLAYLISTS", FontId::new(11.5, bold()), FAINT);
+        let plus = Rect::from_center_size(pos2(header.right() - 14.0, header.center().y), vec2(26.0, 26.0));
+        let new = icon_button(ui, plus, Id::new("new-playlist")).on_hover_text("New playlist");
+        paint_plus(&painter, plus.center(), 5.5, if new.hovered() { TEXT } else { MUTED });
+        if new.clicked() {
+            let name = self.library.default_name();
+            self.library.playlists.push(Playlist { name, videos: Vec::new() });
+            self.open_playlist(self.library.playlists.len() - 1);
+            self.start_rename(String::new());
+            self.library_changed();
+        }
+        ui.add_space(4.0);
+
+        let mut open = None;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (i, playlist) in self.library.playlists.iter().enumerate() {
+                let selected = self.view == View::Playlist(i);
+                let playing = self.queue_playlist == Some(i) && self.now_playing.is_some();
+                let count = Some(playlist.videos.len());
+                if nav_row(ui, w, paint_note, &playlist.name, count, selected, playing).clicked() {
+                    open = Some(i);
+                }
+            }
+        });
+        if let Some(i) = open {
+            self.open_playlist(i);
+        }
+    }
+
+    fn start_rename(&mut self, initial: String) {
+        self.renaming = Some(initial);
+        self.focus_rename = true;
+    }
+
+    fn playlist_view(&mut self, ui: &mut Ui, p: usize) {
+        let ctx = ui.ctx().clone();
+        ui.add_space(8.0);
+        let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+        let cy = header.top() + 20.0;
+        let mut right = header.right() - 4.0;
+        let empty = self.library.playlists[p].videos.is_empty();
+
+        self.confirm_delete = self.confirm_delete.filter(|at| at.elapsed() < CONFIRM_DELETE_FOR);
+        let confirming = self.confirm_delete.is_some();
+        let (label, pill) = if confirming { ("Click again to delete", Pill::Danger) } else { ("Delete", Pill::Plain) };
+        let delete = pill_button(ui, &mut right, cy, "delete", label, pill, true);
+        // A double click must not count as the confirmation.
+        if delete.clicked() && !delete.double_clicked() {
+            if confirming {
+                self.delete_playlist(p);
+                return;
+            }
+            self.confirm_delete = Some(Instant::now());
+        }
+        if self.confirm_delete.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if pill_button(ui, &mut right, cy, "rename", "Rename", Pill::Plain, true).clicked() {
+            let name = self.library.playlists[p].name.clone();
+            self.start_rename(name);
+        }
+        if pill_button(ui, &mut right, cy, "play-all", "Play", Pill::Play, !empty).clicked() {
+            self.play_playlist(p, 0, &ctx);
+        }
+
+        let title_rect = Rect::from_min_max(header.min, pos2(right - 16.0, header.top() + 40.0));
+        let painter = ui.painter().clone();
+        let name = self.library.playlists[p].name.clone();
+        let mut finished_rename = None;
+        if let Some(buffer) = &mut self.renaming {
+            ui.scope_builder(UiBuilder::new().max_rect(title_rect), |ui| {
+                let edit = egui::TextEdit::singleline(buffer)
+                    .font(FontId::new(22.0, bold()))
+                    .hint_text(name.as_str())
+                    .desired_width(f32::INFINITY);
+                let resp = ui.add(edit);
+                // Requested after `add`: egui drops focus requested earlier in a frame with a click elsewhere.
+                if std::mem::take(&mut self.focus_rename) {
+                    resp.request_focus();
+                }
+                if resp.lost_focus() {
+                    finished_rename = Some(!ui.input(|i| i.key_pressed(Key::Escape)));
+                }
+            });
+        } else {
+            let title = single_line(&painter, &name, FontId::new(28.0, bold()), TEXT, title_rect.width());
+            painter.galley(title_rect.min, title, TEXT);
+        }
+        match finished_rename {
+            Some(true) => self.commit_rename(),
+            Some(false) => self.renaming = None,
+            None => {}
+        }
+        let summary = self.library.playlists[p].summary();
+        let summary_pos = pos2(header.left(), header.top() + 52.0);
+        painter.text(summary_pos, Align2::LEFT_CENTER, summary, FontId::proportional(13.5), MUTED);
+        ui.add_space(10.0);
+
+        if empty {
+            centered_message(ui, "Nothing here yet", "Hover over any search result and click + to add it here.");
+            return;
+        }
+
+        let playing_id = self.now_playing.as_ref().map(|v| v.id.clone());
+        let dragging = egui::DragAndDrop::has_payload_of_type::<TrackDrag>(&ctx);
+        let (mut play, mut remove, mut moved) = (None, None, None);
+        let videos = &self.library.playlists[p].videos;
+        egui::ScrollArea::vertical().id_salt(("playlist", p)).auto_shrink(false).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+            for (i, video) in videos.iter().enumerate() {
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, ROW_H), Sense::click_and_drag());
+                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                resp.dnd_set_drag_payload(TrackDrag { playlist: p, index: i });
+                let selected = self.list_selected == Some(i);
+                if selected && self.scroll_to_selected {
+                    ui.scroll_to_rect(rect.expand(8.0), None);
+                }
+                if resp.hovered() && ui.input(|inp| inp.pointer.delta() != Vec2::ZERO) {
+                    self.list_selected = Some(i);
+                }
+                if !ui.is_rect_visible(rect) {
+                    continue;
+                }
+                let hot = !dragging && (ui.rect_contains_pointer(rect) || selected);
+                let playing = playing_id.as_deref() == Some(video.id.as_str());
+                if track_row(ui, rect, i, video, hot, playing).is_some_and(|r| r.clicked()) {
+                    remove = Some(i);
+                } else if resp.clicked() {
+                    play = Some(i);
+                }
+                if resp.dnd_hover_payload::<TrackDrag>().is_some() {
+                    let above = ui.input(|inp| inp.pointer.hover_pos()).is_some_and(|pos| pos.y < rect.center().y);
+                    let y = if above { rect.top() } else { rect.bottom() };
+                    ui.painter().hline(rect.x_range(), y, Stroke::new(2.0, ACCENT));
+                    if let Some(drag) = resp.dnd_release_payload::<TrackDrag>()
+                        && drag.playlist == p
+                        && drag.index < videos.len()
+                    {
+                        moved = Some((drag.index, if above { i } else { i + 1 }));
+                    }
+                }
+            }
+            ui.add_space(24.0);
+        });
+        self.scroll_to_selected = false;
+        if dragging {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+        }
+
+        if let Some(i) = remove {
+            self.library.playlists[p].videos.remove(i);
+            self.list_selected = None;
+            self.library_changed();
+        } else if let Some((from, before)) = moved {
+            self.list_selected = Some(self.library.playlists[p].move_video(from, before));
+            self.library_changed();
+        } else if let Some(i) = play {
+            self.play_playlist(p, i, &ctx);
         }
     }
 
@@ -682,6 +1020,7 @@ impl App {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.prefetch();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
@@ -705,6 +1044,14 @@ impl eframe::App for App {
                 .show(ui, |ui| self.player_bar(ui));
         }
 
+        if !self.library.playlists.is_empty() {
+            egui::Panel::left("library")
+                .exact_size(SIDEBAR_W)
+                .resizable(false)
+                .frame(Frame::new().fill(BG).inner_margin(Margin { left: 16, right: 12, top: 6, bottom: 12 }))
+                .show(ui, |ui| self.sidebar(ui));
+        }
+
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BG).inner_margin(Margin { left: 28, right: 24, top: 6, bottom: 0 }))
             .show(ui, |ui| self.body(ui));
@@ -717,6 +1064,18 @@ impl eframe::App for App {
     }
 }
 
+/// A removed current song keeps its place ahead of the next upcoming song still listed.
+fn follow_playlist(queue: &[Video], pos: usize, current: &Video, playlist: &[Video]) -> (Vec<Video>, usize) {
+    let mut videos = playlist.to_vec();
+    let at = |id: &str| videos.iter().position(|v| v.id == id);
+    if let Some(pos) = at(&current.id) {
+        return (videos, pos);
+    }
+    let pos = queue.iter().skip(pos + 1).find_map(|next| at(&next.id)).unwrap_or(videos.len());
+    videos.insert(pos, current.clone());
+    (videos, pos)
+}
+
 fn search_id() -> Id {
     Id::new("search")
 }
@@ -725,15 +1084,16 @@ fn icon_button(ui: &mut Ui, rect: Rect, id: Id) -> Response {
     ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn video_card(ui: &mut Ui, video: &Video, size: Vec2, selected: bool, playing: bool) -> Response {
+fn video_card(ui: &mut Ui, video: &Video, size: Vec2, selected: bool, playing: bool) -> (Response, Option<Response>) {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
     if !ui.is_rect_visible(rect) {
-        return resp;
+        return (resp, None);
     }
-    let hot = resp.hovered() || selected;
+    // Not `hovered()`, which turns off while the pointer is over the add button.
+    let hot = ui.rect_contains_pointer(rect) || selected;
     let t = ease_out(ui.ctx().animate_bool_with_time(resp.id.with("hot"), hot, 0.14));
-    let painter = ui.painter();
+    let painter = &ui.painter().clone();
 
     let lift = -3.0 * t;
     let back = rect.expand(8.0).translate(vec2(0.0, lift));
@@ -758,6 +1118,15 @@ fn video_card(ui: &mut Ui, video: &Video, size: Vec2, selected: bool, playing: b
         let c = thumb.center();
         painter.circle_filled(c, r, ACCENT.gamma_multiply(0.92 * t));
         paint_play(painter, c + vec2(r * 0.08, 0.0), r * 0.42, Color32::WHITE.gamma_multiply(t));
+    }
+    let add_rect = Rect::from_center_size(pos2(thumb.right() - 22.0, thumb.top() + 22.0), vec2(30.0, 30.0));
+    let add = icon_button(ui, add_rect, resp.id.with("add")).on_hover_text("Add to playlist");
+    let menu_open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&add));
+    let a = if menu_open { 1.0 } else { t };
+    if a > 0.0 {
+        let fill = if add.hovered() || menu_open { ACCENT } else { Color32::from_black_alpha((170.0 * a) as u8) };
+        painter.circle_filled(add_rect.center(), 15.0, fill);
+        paint_plus(painter, add_rect.center(), 6.0, Color32::WHITE.gamma_multiply(a));
     }
     if selected {
         painter.rect_stroke(
@@ -795,7 +1164,141 @@ fn video_card(ui: &mut Ui, video: &Video, size: Vec2, selected: bool, playing: b
     let meta = single_line(painter, &video.meta_line(), FontId::proportional(13.5), MUTED, rect.width() - 4.0);
     painter.galley(text_left + vec2(0.0, title_h + 5.0), meta, MUTED);
 
+    (resp, Some(add))
+}
+
+fn add_menu(ui: &mut Ui, playlists: &[Playlist], new_name: &mut String) -> Option<AddTarget> {
+    ui.set_min_width(220.0);
+    let mut target = None;
+    ui.label(egui::RichText::new("Add to playlist").size(12.5).color(MUTED));
+    for (i, playlist) in playlists.iter().enumerate() {
+        if ui.button(&playlist.name).clicked() {
+            target = Some(AddTarget::Existing(i));
+        }
+    }
+    if !playlists.is_empty() {
+        ui.separator();
+    }
+    let edit = ui.add(egui::TextEdit::singleline(new_name).hint_text("New playlist name").desired_width(f32::INFINITY));
+    if playlists.is_empty() && !edit.has_focus() {
+        edit.request_focus();
+    }
+    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !new_name.trim().is_empty() {
+        target = Some(AddTarget::New(new_name.trim().to_owned()));
+        new_name.clear();
+    }
+    if target.is_some() {
+        ui.close();
+    }
+    target
+}
+
+fn nav_row(
+    ui: &mut Ui,
+    width: f32,
+    icon: fn(&egui::Painter, Pos2, Color32),
+    label: &str,
+    count: Option<usize>,
+    selected: bool,
+    playing: bool,
+) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, 38.0), Sense::click());
+    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+    let painter = ui.painter();
+    let hovered = resp.hovered();
+    if selected || hovered {
+        painter.rect_filled(rect, CornerRadius::same(10), if selected { SURFACE_HI } else { SURFACE });
+    }
+    let color = if selected || hovered { TEXT } else { MUTED };
+    icon(painter, pos2(rect.left() + 22.0, rect.center().y), if selected { ACCENT } else { color });
+
+    let right = rect.right() - 12.0;
+    let trailing = if playing {
+        paint_equalizer(painter, pos2(right - 10.5, rect.center().y - 5.0), ui.input(|i| i.time) as f32);
+        18.0
+    } else if let Some(n) = count {
+        let pos = pos2(right, rect.center().y);
+        painter.text(pos, Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.5), FAINT).width() + 8.0
+    } else {
+        0.0
+    };
+    let left = rect.left() + 40.0;
+    let text = single_line(painter, label, FontId::new(14.0, semibold()), color, right - trailing - left);
+    painter.galley(pos2(left, rect.center().y - text.size().y / 2.0), text, color);
     resp
+}
+
+enum Pill {
+    Play,
+    Plain,
+    Danger,
+}
+
+/// Lays out right to left: places the pill so it ends at `right`, then moves `right` past it.
+fn pill_button(ui: &mut Ui, right: &mut f32, cy: f32, id: &str, label: &str, pill: Pill, enabled: bool) -> Response {
+    let painter = &ui.painter().clone();
+    let galley = painter.layout_no_wrap(label.to_owned(), FontId::new(13.5, semibold()), TEXT);
+    let icon_w = if matches!(pill, Pill::Play) { 16.0 } else { 0.0 };
+    let rect = Rect::from_min_max(pos2(*right - galley.size().x - icon_w - 32.0, cy - 17.0), pos2(*right, cy + 17.0));
+    *right = rect.left() - 10.0;
+
+    let resp = ui.interact(rect, Id::new(("pill", id)), if enabled { Sense::click() } else { Sense::hover() });
+    let resp = if enabled { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
+    let hovered = resp.hovered();
+    let (fill, text) = match pill {
+        Pill::Play => (if hovered { ACCENT_SOFT } else { ACCENT }, Color32::WHITE),
+        Pill::Plain => (if hovered { SURFACE_HI } else { SURFACE }, if hovered { TEXT } else { MUTED }),
+        Pill::Danger => (ACCENT.gamma_multiply(0.2), ACCENT_SOFT),
+    };
+    let alpha = if enabled { 1.0 } else { 0.4 };
+    painter.rect_filled(rect, CornerRadius::same(17), fill.gamma_multiply(alpha));
+    let mut x = rect.left() + 16.0;
+    if icon_w > 0.0 {
+        paint_play(painter, pos2(x + 5.0, rect.center().y), 5.5, text.gamma_multiply(alpha));
+        x += icon_w;
+    }
+    painter.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, text.gamma_multiply(alpha));
+    resp
+}
+
+fn track_row(ui: &mut Ui, rect: Rect, i: usize, video: &Video, hot: bool, playing: bool) -> Option<Response> {
+    let painter = &ui.painter().clone();
+    let cy = rect.center().y;
+    if hot {
+        painter.rect_filled(rect.shrink2(vec2(0.0, 2.0)), CornerRadius::same(10), SURFACE);
+    }
+    if playing {
+        paint_equalizer(painter, pos2(rect.left() + 17.0, cy - 5.0), ui.input(|inp| inp.time) as f32);
+    } else {
+        let pos = pos2(rect.left() + 22.0, cy);
+        painter.text(pos, Align2::CENTER_CENTER, (i + 1).to_string(), FontId::proportional(13.5), MUTED);
+    }
+
+    let thumb = Rect::from_min_size(pos2(rect.left() + 44.0, cy - 24.0), vec2(85.0, 48.0));
+    painter.rect_filled(thumb, CornerRadius::same(6), SURFACE_HI);
+    egui::Image::new(video.thumbnail_url())
+        .corner_radius(CornerRadius::same(6))
+        .show_loading_spinner(false)
+        .paint_at(ui, thumb);
+
+    let remove = Rect::from_center_size(pos2(rect.right() - 22.0, cy), vec2(28.0, 28.0));
+    let mut text_right = remove.left() - 10.0;
+    if let Some(label) = video.duration_label() {
+        let pos = pos2(text_right, cy);
+        text_right = painter.text(pos, Align2::RIGHT_CENTER, label, FontId::proportional(13.0), MUTED).left() - 16.0;
+    }
+    let left = thumb.right() + 14.0;
+    let title_color = if playing { ACCENT_SOFT } else { TEXT };
+    let title = single_line(painter, &video.title, FontId::new(14.5, semibold()), title_color, text_right - left);
+    painter.galley(pos2(left, cy - title.size().y - 1.0), title, title_color);
+    let channel = single_line(painter, video.channel_name(), FontId::proportional(13.0), MUTED, text_right - left);
+    painter.galley(pos2(left, cy + 3.0), channel, MUTED);
+
+    hot.then(|| {
+        let resp = icon_button(ui, remove, Id::new(("remove-track", i))).on_hover_text("Remove from playlist");
+        paint_close(painter, remove.center(), if resp.hovered() { TEXT } else { MUTED });
+        resp
+    })
 }
 
 fn single_line(painter: &egui::Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<egui::Galley> {
@@ -930,6 +1433,19 @@ fn paint_speaker(painter: &egui::Painter, c: Pos2, volume: f64, color: Color32) 
     }
 }
 
+fn paint_plus(painter: &egui::Painter, c: Pos2, r: f32, color: Color32) {
+    let s = Stroke::new(2.0, color);
+    painter.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], s);
+    painter.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], s);
+}
+
+fn paint_note(painter: &egui::Painter, c: Pos2, color: Color32) {
+    let stroke = Stroke::new(1.8, color);
+    painter.circle_filled(c + vec2(-2.5, 4.0), 3.2, color);
+    painter.line_segment([c + vec2(0.4, 4.0), c + vec2(0.4, -7.0)], stroke);
+    painter.line_segment([c + vec2(0.4, -7.0), c + vec2(5.5, -4.5)], stroke);
+}
+
 fn paint_close(painter: &egui::Painter, c: Pos2, color: Color32) {
     let s = Stroke::new(1.8, color);
     painter.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], s);
@@ -1002,7 +1518,27 @@ fn attach_parent_console() {}
 
 #[cfg(test)]
 mod tests {
-    use super::fmt_time;
+    use super::{Video, fmt_time, follow_playlist};
+
+    fn videos(ids: &str) -> Vec<Video> {
+        ids.chars().map(|id| Video { id: id.to_string(), ..Default::default() }).collect()
+    }
+
+    fn followed(queue: &str, pos: usize, current: &str, playlist: &str) -> (String, usize) {
+        let current = Video { id: current.into(), ..Default::default() };
+        let (queue, pos) = follow_playlist(&videos(queue), pos, &current, &videos(playlist));
+        (queue.iter().map(|v| v.id.as_str()).collect(), pos)
+    }
+
+    #[test]
+    fn queue_follows_playlist_edits() {
+        assert_eq!(followed("abc", 1, "b", "abcd"), ("abcd".into(), 1));
+        assert_eq!(followed("abc", 1, "b", "cba"), ("cba".into(), 1));
+        assert_eq!(followed("abc", 0, "a", "bc"), ("abc".into(), 0));
+        assert_eq!(followed("abc", 0, "a", "c"), ("ac".into(), 0));
+        assert_eq!(followed("abcd", 1, "b", "ad"), ("abd".into(), 1));
+        assert_eq!(followed("ab", 0, "a", ""), ("a".into(), 0));
+    }
 
     #[test]
     fn formats_times() {

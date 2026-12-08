@@ -17,6 +17,7 @@ It is written in Rust with [egui](https://github.com/emilk/egui). Playback is ha
 - Search results with thumbnails, durations and view counts
 - Audio-only playback with play/pause, seek, volume and skip
 - Autoplay: when a track ends, the next search result starts
+- Playlists: save songs to named playlists, reorder them and play them straight through
 - Keyboard-first: search, navigate and play without the mouse
 - Paste a YouTube link to play it directly
 - Native window, low memory use, no Electron
@@ -67,11 +68,18 @@ Run `./scripts/uninstall-macos.sh` or `.\scripts\uninstall-windows.ps1`.
 | `Space` | Pause / resume |
 | `Esc` | Leave the search box |
 
+## Playlists
+
+Hover over a search result and click **+**, or right-click it, to add it to a playlist or start a new one. Playlists appear in the sidebar. Open one to play it from the top or from any song, drag songs to reorder them, or remove them. In a playlist, `↑`/`↓` and `Enter` pick and play songs.
+
+Playlists are saved to `playlists.json` after every change, in `~/Library/Application Support/fast.yt/` on macOS and `%APPDATA%\fast.yt\` on Windows.
+
 ## How it works
 
 - **Search** calls YouTube's web search endpoint directly over HTTPS and falls back to `yt-dlp` if that fails.
 - **Playback** runs mpv in the background with video disabled. fast.yt controls it over mpv's [JSON IPC](https://mpv.io/manual/stable/#json-ipc) (a named pipe on Windows, a Unix socket on macOS) for pause, seek and volume, and to detect when a track ends.
-- mpv uses yt-dlp to resolve the audio stream.
+- mpv uses yt-dlp to resolve the audio stream, and downloads it in 10 MB requests because YouTube throttles larger ones.
+- YouTube holds back new streams for a few seconds, so fast.yt loads the song most likely to play next in a paused mpv: the next song in the queue, or before anything plays, the first search result or the first song of the open playlist. Skips and autoplay then start almost instantly.
 
 [deno](https://deno.com) is optional but recommended: yt-dlp uses it to answer YouTube's download challenges, and without it YouTube may throttle playback.
 

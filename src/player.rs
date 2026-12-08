@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const POLL_EVERY: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Comfortably inside YouTube's ~6 hour stream URL expiry.
+const PRELOAD_FOR: Duration = Duration::from_secs(60 * 60);
 
 static NEXT_SESSION: AtomicU32 = AtomicU32::new(1);
 
@@ -27,18 +29,79 @@ pub enum Control {
     TogglePause,
     SeekTo(f64),
     SetVolume(f64),
+    Resume,
+}
+
+struct Mpv {
+    child: Child,
+    pipe: String,
+}
+
+impl Mpv {
+    fn spawn(tools: &Tools, url: &str, volume: f64, paused: bool, extra: &[&str]) -> Result<Self, String> {
+        let mpv = tools.mpv.as_ref().ok_or("mpv isn't installed")?;
+        let pipe = pipe_path(NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+        let mut cmd = Command::new(mpv);
+        cmd.args(mpv_args(url, &pipe, volume, paused, tools.ytdl_hook_args())).args(extra);
+        yt::prepare_child(&mut cmd);
+        let child = cmd.spawn().map_err(|e| format!("Couldn't start mpv: {e}"))?;
+        Ok(Self { child, pipe })
+    }
+
+    fn running(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Mpv {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&self.pipe);
+    }
+}
+
+/// A paused mpv that has already resolved, waited out and buffered a stream.
+struct Preload {
+    url: String,
+    mpv: Mpv,
+    started: Instant,
+}
+
+impl Preload {
+    fn serves(&self, url: &str) -> bool {
+        self.url == url && self.started.elapsed() < PRELOAD_FOR
+    }
 }
 
 pub struct Player {
-    child: Option<Child>,
+    mpv: Option<Mpv>,
     tx: Option<mpsc::Sender<Control>>,
     status: Arc<Mutex<Status>>,
     volume: f64,
+    preload: Option<Preload>,
 }
 
 impl Player {
     pub fn new() -> Self {
-        Self { child: None, tx: None, status: Arc::default(), volume: 80.0 }
+        Self { mpv: None, tx: None, status: Arc::default(), volume: 80.0, preload: None }
+    }
+
+    /// Best effort: errors surface when the video is actually played. `None` drops any preload.
+    pub fn preload(&mut self, tools: &Tools, url: Option<&str>) {
+        let Some(url) = url else {
+            self.preload = None;
+            return;
+        };
+        if self.preload.as_ref().is_some_and(|p| p.serves(url)) {
+            return;
+        }
+        self.preload = Mpv::spawn(tools, url, self.volume, true, &[]).ok().map(|mpv| Preload {
+            url: url.to_owned(),
+            mpv,
+            started: Instant::now(),
+        });
     }
 
     pub fn play_audio(&mut self, tools: &Tools, url: &str, ctx: &egui::Context) -> Result<(), String> {
@@ -51,22 +114,28 @@ impl Player {
     }
 
     fn start(&mut self, tools: &Tools, url: &str, ctx: &egui::Context, extra: &[&str]) -> Result<(), String> {
+        let preloaded = self
+            .preload
+            .take()
+            .filter(|p| extra.is_empty() && p.serves(url))
+            .map(|p| p.mpv)
+            .and_then(|mut mpv| mpv.running().then_some(mpv));
         self.stop();
-        let mpv = tools.mpv.as_ref().ok_or("mpv isn't installed")?;
-        let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
-        let pipe = pipe_path(session);
-
-        let mut cmd = Command::new(mpv);
-        cmd.args(mpv_args(url, &pipe, self.volume, tools.ytdl_hook_args())).args(extra);
-        yt::prepare_child(&mut cmd);
-        let child = cmd.spawn().map_err(|e| format!("Couldn't start mpv: {e}"))?;
+        let (tx, rx) = mpsc::channel();
+        let mpv = match preloaded {
+            Some(mpv) => {
+                let _ = tx.send(Control::SetVolume(self.volume));
+                let _ = tx.send(Control::Resume);
+                mpv
+            }
+            None => Mpv::spawn(tools, url, self.volume, false, extra)?,
+        };
 
         let status = Arc::new(Mutex::new(Status { volume: self.volume, ..Default::default() }));
-        let (tx, rx) = mpsc::channel();
-        let (thread_status, ctx) = (status.clone(), ctx.clone());
+        let (pipe, thread_status, ctx) = (mpv.pipe.clone(), status.clone(), ctx.clone());
         std::thread::spawn(move || run_ipc(&pipe, rx, thread_status, ctx));
 
-        self.child = Some(child);
+        self.mpv = Some(mpv);
         self.tx = Some(tx);
         self.status = status;
         Ok(())
@@ -82,6 +151,7 @@ impl Player {
                     s.volume = v;
                     self.volume = v;
                 }
+                Control::Resume => s.paused = false,
             }
         }
         if let Some(tx) = &self.tx {
@@ -99,38 +169,32 @@ impl Player {
 
     /// `Some(true)` when the track played to the end, `Some(false)` when mpv failed.
     pub fn poll_finished(&mut self) -> Option<bool> {
-        let exit = self.child.as_mut()?.try_wait().ok()??;
-        self.child = None;
+        let exit = self.mpv.as_mut()?.child.try_wait().ok()??;
+        self.mpv = None;
         self.tx = None;
         Some(exit.success())
     }
 
     pub fn stop(&mut self) {
         self.tx = None;
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-impl Drop for Player {
-    fn drop(&mut self) {
-        self.stop();
+        self.mpv = None;
+        self.preload = None;
     }
 }
 
 /// Network settings for flaky or filtered connections (e.g. corporate proxies): drop a stalled
 /// connection after 10 s instead of mpv's default 60 s, reconnect automatically, and refill a few
 /// seconds of buffer after a stall so playback doesn't stutter on and off.
-const NETWORK_ARGS: [&str; 4] = [
+const NETWORK_ARGS: [&str; 5] = [
     "--network-timeout=10",
     "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+    // YouTube throttles any single request over 10 MiB to ~11 KB/s, below the audio bitrate.
+    "--stream-lavf-o-append=request_size=10485760",
     "--cache=yes",
     "--cache-pause-wait=3",
 ];
 
-fn mpv_args(url: &str, pipe: &str, volume: f64, ytdl_hook: Option<String>) -> Vec<String> {
+fn mpv_args(url: &str, pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<String>) -> Vec<String> {
     let mut args: Vec<String> = [
         url,
         "--no-video",
@@ -145,6 +209,10 @@ fn mpv_args(url: &str, pipe: &str, volume: f64, ytdl_hook: Option<String>) -> Ve
     args.extend(NETWORK_ARGS.map(str::to_owned));
     args.push(format!("--input-ipc-server={pipe}"));
     args.push(format!("--volume={volume}"));
+    if paused {
+        // Caps what an unplayed preload downloads (mpv defaults to 150 MiB); still ~15 min of audio once playing.
+        args.extend(["--pause", "--demuxer-max-bytes=16MiB"].map(str::to_owned));
+    }
     args.extend(ytdl_hook);
     args
 }
@@ -186,6 +254,7 @@ fn run_ipc(path: &str, rx: mpsc::Receiver<Control>, status: Arc<Mutex<Status>>, 
                 Ok(Control::TogglePause) => json!(["cycle", "pause"]),
                 Ok(Control::SeekTo(t)) => json!(["seek", t, "absolute"]),
                 Ok(Control::SetVolume(v)) => json!(["set_property", "volume", v]),
+                Ok(Control::Resume) => json!(["set_property", "pause", false]),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => return,
             };
@@ -310,7 +379,8 @@ mod tests {
 
     #[test]
     fn mpv_is_launched_audio_only() {
-        let args = mpv_args("https://youtu.be/x", "PIPE", 80.0, Some("--script-opts=ytdl_hook-ytdl_path=Y".into()));
+        let args =
+            mpv_args("https://youtu.be/x", "PIPE", 80.0, false, Some("--script-opts=ytdl_hook-ytdl_path=Y".into()));
         assert_eq!(
             args,
             [
@@ -323,6 +393,7 @@ mod tests {
                 "--ytdl-format=bestaudio/best",
                 "--network-timeout=10",
                 "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
+                "--stream-lavf-o-append=request_size=10485760",
                 "--cache=yes",
                 "--cache-pause-wait=3",
                 "--input-ipc-server=PIPE",
@@ -330,7 +401,15 @@ mod tests {
                 "--script-opts=ytdl_hook-ytdl_path=Y",
             ]
         );
-        assert_eq!(mpv_args("u", "p", 35.5, None).last().unwrap(), "--volume=35.5");
+        assert_eq!(mpv_args("u", "p", 35.5, false, None).last().unwrap(), "--volume=35.5");
+    }
+
+    #[test]
+    fn preloads_start_paused_with_a_small_buffer() {
+        let plain = mpv_args("u", "p", 35.5, false, None);
+        let args = mpv_args("u", "p", 35.5, true, Some("HOOK".into()));
+        assert_eq!(args[..plain.len()], plain);
+        assert_eq!(args[plain.len()..], ["--pause", "--demuxer-max-bytes=16MiB", "HOOK"]);
     }
 
     #[test]
