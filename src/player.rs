@@ -1,3 +1,4 @@
+use crate::awake::Awake;
 use crate::yt::{self, Tools};
 use eframe::egui;
 use serde_json::{Value, json};
@@ -115,11 +116,12 @@ pub struct Player {
     status: Arc<Mutex<Status>>,
     volume: f64,
     preload: Option<Preload>,
+    awake: Option<Awake>,
 }
 
 impl Player {
     pub fn new() -> Self {
-        Self { session: None, status: Arc::default(), volume: 80.0, preload: None }
+        Self { session: None, status: Arc::default(), volume: 80.0, preload: None, awake: None }
     }
 
     /// Best effort: errors surface when the video is actually played. `None` drops any preload.
@@ -162,6 +164,7 @@ impl Player {
         let _ = session.repaint.set(ctx.clone());
         self.status = Arc::clone(&session.status);
         self.session = Some(session);
+        self.awake = Some(Awake::new());
         if promoted {
             self.send(Control::SetVolume(self.volume));
             self.send(Control::Resume);
@@ -199,12 +202,14 @@ impl Player {
     pub fn poll_finished(&mut self) -> Option<bool> {
         let exit = self.session.as_ref()?.mpv.exit()?;
         self.session = None;
+        self.awake = None;
         Some(exit.success())
     }
 
     pub fn stop(&mut self) {
         self.session = None;
         self.preload = None;
+        self.awake = None;
     }
 }
 
