@@ -2,14 +2,15 @@ use crate::yt::{self, Tools};
 use eframe::egui;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc::{self, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const POLL_EVERY: Duration = Duration::from_millis(250);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const QUIT_TIMEOUT: Duration = Duration::from_secs(5);
 // Comfortably inside YouTube's ~6 hour stream URL expiry.
 const PRELOAD_FOR: Duration = Duration::from_secs(60 * 60);
 
@@ -33,39 +34,73 @@ pub enum Control {
 }
 
 struct Mpv {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     pipe: String,
 }
 
 impl Mpv {
-    fn spawn(tools: &Tools, url: &str, volume: f64, paused: bool, extra: &[&str]) -> Result<Self, String> {
+    fn spawn(tools: &Tools, volume: f64, paused: bool, extra: &[&str]) -> Result<Self, String> {
         let mpv = tools.mpv.as_ref().ok_or("mpv isn't installed")?;
         let pipe = pipe_path(NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
         let mut cmd = Command::new(mpv);
-        cmd.args(mpv_args(url, &pipe, volume, paused, tools.ytdl_hook_args())).args(extra);
+        cmd.args(mpv_args(&pipe, volume, paused, tools.ytdl_hook_args())).args(extra);
         yt::prepare_child(&mut cmd);
         let child = cmd.spawn().map_err(|e| format!("Couldn't start mpv: {e}"))?;
-        Ok(Self { child, pipe })
+        Ok(Self { child: Arc::new(Mutex::new(child)), pipe })
     }
 
-    fn running(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
+    fn exit(&self) -> Option<ExitStatus> {
+        exit_status(&self.child)
     }
+}
+
+fn exit_status(child: &Mutex<Child>) -> Option<ExitStatus> {
+    child.lock().unwrap().try_wait().ok().flatten()
+}
+
+fn reap(child: &Mutex<Child>) {
+    let mut child = child.lock().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 impl Drop for Mpv {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        reap(&self.child);
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.pipe);
     }
 }
 
-/// A paused mpv that has already resolved, waited out and buffered a stream.
+struct Session {
+    mpv: Mpv,
+    tx: mpsc::Sender<Control>,
+    status: Arc<Mutex<Status>>,
+    repaint: Arc<OnceLock<egui::Context>>,
+}
+
+impl Session {
+    fn start(tools: &Tools, url: &str, volume: f64, paused: bool, extra: &[&str]) -> Result<Self, String> {
+        let mpv = Mpv::spawn(tools, volume, paused, extra)?;
+        let (tx, rx) = mpsc::channel();
+        let status = Arc::new(Mutex::new(Status { volume, paused, ..Default::default() }));
+        let repaint = Arc::new(OnceLock::new());
+        let worker = Worker {
+            pipe: mpv.pipe.clone(),
+            url: url.to_owned(),
+            child: Arc::clone(&mpv.child),
+            status: Arc::clone(&status),
+            repaint: Arc::clone(&repaint),
+        };
+        std::thread::spawn(move || worker.run(rx));
+        Ok(Self { mpv, tx, status, repaint })
+    }
+}
+
+/// A paused mpv that has already looked up and buffered a song.
 struct Preload {
     url: String,
-    mpv: Mpv,
+    session: Session,
     started: Instant,
 }
 
@@ -76,8 +111,7 @@ impl Preload {
 }
 
 pub struct Player {
-    mpv: Option<Mpv>,
-    tx: Option<mpsc::Sender<Control>>,
+    session: Option<Session>,
     status: Arc<Mutex<Status>>,
     volume: f64,
     preload: Option<Preload>,
@@ -85,7 +119,7 @@ pub struct Player {
 
 impl Player {
     pub fn new() -> Self {
-        Self { mpv: None, tx: None, status: Arc::default(), volume: 80.0, preload: None }
+        Self { session: None, status: Arc::default(), volume: 80.0, preload: None }
     }
 
     /// Best effort: errors surface when the video is actually played. `None` drops any preload.
@@ -97,9 +131,9 @@ impl Player {
         if self.preload.as_ref().is_some_and(|p| p.serves(url)) {
             return;
         }
-        self.preload = Mpv::spawn(tools, url, self.volume, true, &[]).ok().map(|mpv| Preload {
+        self.preload = Session::start(tools, url, self.volume, true, &[]).ok().map(|session| Preload {
             url: url.to_owned(),
-            mpv,
+            session,
             started: Instant::now(),
         });
     }
@@ -117,27 +151,21 @@ impl Player {
         let preloaded = self
             .preload
             .take()
-            .filter(|p| extra.is_empty() && p.serves(url))
-            .map(|p| p.mpv)
-            .and_then(|mut mpv| mpv.running().then_some(mpv));
+            .filter(|p| extra.is_empty() && p.serves(url) && p.session.mpv.exit().is_none())
+            .map(|p| p.session);
         self.stop();
-        let (tx, rx) = mpsc::channel();
-        let mpv = match preloaded {
-            Some(mpv) => {
-                let _ = tx.send(Control::SetVolume(self.volume));
-                let _ = tx.send(Control::Resume);
-                mpv
-            }
-            None => Mpv::spawn(tools, url, self.volume, false, extra)?,
+        let promoted = preloaded.is_some();
+        let session = match preloaded {
+            Some(session) => session,
+            None => Session::start(tools, url, self.volume, false, extra)?,
         };
-
-        let status = Arc::new(Mutex::new(Status { volume: self.volume, ..Default::default() }));
-        let (pipe, thread_status, ctx) = (mpv.pipe.clone(), status.clone(), ctx.clone());
-        std::thread::spawn(move || run_ipc(&pipe, rx, thread_status, ctx));
-
-        self.mpv = Some(mpv);
-        self.tx = Some(tx);
-        self.status = status;
+        let _ = session.repaint.set(ctx.clone());
+        self.status = Arc::clone(&session.status);
+        self.session = Some(session);
+        if promoted {
+            self.send(Control::SetVolume(self.volume));
+            self.send(Control::Resume);
+        }
         Ok(())
     }
 
@@ -154,8 +182,8 @@ impl Player {
                 Control::Resume => s.paused = false,
             }
         }
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(control);
+        if let Some(session) = &self.session {
+            let _ = session.tx.send(control);
         }
     }
 
@@ -169,15 +197,13 @@ impl Player {
 
     /// `Some(true)` when the track played to the end, `Some(false)` when mpv failed.
     pub fn poll_finished(&mut self) -> Option<bool> {
-        let exit = self.mpv.as_mut()?.child.try_wait().ok()??;
-        self.mpv = None;
-        self.tx = None;
+        let exit = self.session.as_ref()?.mpv.exit()?;
+        self.session = None;
         Some(exit.success())
     }
 
     pub fn stop(&mut self) {
-        self.tx = None;
-        self.mpv = None;
+        self.session = None;
         self.preload = None;
     }
 }
@@ -194,18 +220,21 @@ const NETWORK_ARGS: [&str; 5] = [
     "--cache-pause-wait=3",
 ];
 
-fn mpv_args(url: &str, pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<String>) -> Vec<String> {
+fn mpv_args(pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<String>) -> Vec<String> {
     let mut args: Vec<String> = [
-        url,
         "--no-video",
         "--sid=no",
         "--force-window=no",
-        "--idle=no",
+        // Never exits on its own; the session thread quits it when the song ends, so exit still means "finished".
+        "--idle=yes",
         "--no-terminal",
         "--ytdl-format=bestaudio/best",
+        // Stream links play directly; yt-dlp can't resolve them, so a failed one mustn't be retried through it.
+        "--script-opts-append=ytdl_hook-exclude=googlevideo",
     ]
     .map(str::to_owned)
     .into();
+    args.push(format!("--ytdl-raw-options-append=extractor-args={}", yt::YTDLP_CLIENTS));
     args.extend(NETWORK_ARGS.map(str::to_owned));
     args.push(format!("--input-ipc-server={pipe}"));
     args.push(format!("--volume={volume}"));
@@ -215,6 +244,38 @@ fn mpv_args(url: &str, pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<
     }
     args.extend(ytdl_hook);
     args
+}
+
+const PLAYED: i32 = 0;
+// mpv's own exit code for "nothing could be played".
+const FAILED: i32 = 2;
+
+#[derive(Debug, PartialEq)]
+enum Next {
+    Wait,
+    Load(String),
+    Quit(i32),
+}
+
+struct Playback {
+    fallback: Option<String>,
+}
+
+impl Playback {
+    fn on_event(&mut self, event: &Value) -> Next {
+        match event.get("event").and_then(Value::as_str) {
+            Some("file-loaded") => {
+                self.fallback = None;
+                Next::Wait
+            }
+            Some("end-file") => match event.get("reason").and_then(Value::as_str) {
+                Some("eof") => Next::Quit(PLAYED),
+                Some("error") => self.fallback.take().map_or(Next::Quit(FAILED), Next::Load),
+                _ => Next::Wait,
+            },
+            _ => Next::Wait,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -237,60 +298,150 @@ fn connect(path: &str) -> io::Result<std::os::unix::net::UnixStream> {
     std::os::unix::net::UnixStream::connect(path)
 }
 
-fn run_ipc(path: &str, rx: mpsc::Receiver<Control>, status: Arc<Mutex<Status>>, ctx: egui::Context) {
-    let started = Instant::now();
-    let stream = loop {
-        match connect(path) {
-            Ok(s) => break s,
-            Err(_) if started.elapsed() < CONNECT_TIMEOUT => std::thread::sleep(Duration::from_millis(40)),
-            Err(_) => return,
-        }
-    };
-    let mut conn = Ipc { reader: BufReader::new(stream), next_id: 0 };
+struct Worker {
+    pipe: String,
+    url: String,
+    child: Arc<Mutex<Child>>,
+    status: Arc<Mutex<Status>>,
+    repaint: Arc<OnceLock<egui::Context>>,
+}
 
-    loop {
+enum End {
+    Quit,
+    Stop,
+}
+
+impl Worker {
+    fn run(self, rx: mpsc::Receiver<Control>) {
+        if let End::Quit = self.play(&rx) {
+            let deadline = Instant::now() + QUIT_TIMEOUT;
+            while !self.gone() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        // Reap before waking the app: if it looked while mpv was still exiting, it would see a
+        // running player and go back to sleep.
+        reap(&self.child);
+        self.notify();
+    }
+
+    fn notify(&self) {
+        if let Some(ctx) = self.repaint.get() {
+            ctx.request_repaint();
+        }
+    }
+
+    fn gone(&self) -> bool {
+        exit_status(&self.child).is_some()
+    }
+
+    fn play(&self, rx: &mpsc::Receiver<Control>) -> End {
+        let id = yt::video_id(&self.url);
+        let watch = match id {
+            Some(id) => yt::watch_url(id),
+            None if self.url.starts_with("https://") => self.url.clone(),
+            None => return End::Stop,
+        };
+        if self.gone() {
+            return End::Stop;
+        }
+        let direct = id.and_then(|id| yt::stream_url(id).ok());
+        let (initial, mut playback) = match direct {
+            Some(stream) => (stream, Playback { fallback: Some(watch) }),
+            None => (watch, Playback { fallback: None }),
+        };
+
+        let started = Instant::now();
+        let stream = loop {
+            if self.gone() {
+                return End::Stop;
+            }
+            match connect(&self.pipe) {
+                Ok(s) => break s,
+                Err(_) if started.elapsed() < CONNECT_TIMEOUT => std::thread::sleep(Duration::from_millis(40)),
+                Err(_) => return End::Stop,
+            }
+        };
+        let mut conn = Ipc::new(stream);
+        if conn.command(json!(["loadfile", initial])).is_err() {
+            return End::Stop;
+        }
+
         loop {
-            let command = match rx.try_recv() {
-                Ok(Control::TogglePause) => json!(["cycle", "pause"]),
-                Ok(Control::SeekTo(t)) => json!(["seek", t, "absolute"]),
-                Ok(Control::SetVolume(v)) => json!(["set_property", "volume", v]),
-                Ok(Control::Resume) => json!(["set_property", "pause", false]),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => return,
+            let received = match rx.recv_timeout(POLL_EVERY) {
+                Ok(control) => Some(control),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return End::Stop,
             };
-            if conn.request(command).is_err() {
-                return;
+            for control in received.into_iter().chain(rx.try_iter()) {
+                let command = match control {
+                    Control::TogglePause => json!(["cycle", "pause"]),
+                    Control::SeekTo(t) => json!(["seek", t, "absolute"]),
+                    Control::SetVolume(v) => json!(["set_property", "volume", v]),
+                    Control::Resume => json!(["set_property", "pause", false]),
+                };
+                if conn.request(command).is_err() {
+                    return End::Stop;
+                }
             }
-        }
 
-        let polled = (|| -> io::Result<Status> {
-            Ok(Status {
-                position: conn.request(json!(["get_property", "time-pos"]))?.as_f64(),
-                duration: conn.request(json!(["get_property", "duration"]))?.as_f64(),
-                paused: conn.request(json!(["get_property", "pause"]))?.as_bool().unwrap_or(false),
-                volume: conn.request(json!(["get_property", "volume"]))?.as_f64().unwrap_or(80.0),
-                buffering: conn.request(json!(["get_property", "paused-for-cache"]))?.as_bool().unwrap_or(false),
-            })
-        })();
-        match polled {
-            Ok(s) => *status.lock().unwrap() = s,
-            Err(_) => {
-                ctx.request_repaint();
-                return;
+            let polled = (|| -> io::Result<Status> {
+                Ok(Status {
+                    position: conn.request(json!(["get_property", "time-pos"]))?.as_f64(),
+                    duration: conn.request(json!(["get_property", "duration"]))?.as_f64(),
+                    paused: conn.request(json!(["get_property", "pause"]))?.as_bool().unwrap_or(false),
+                    volume: conn.request(json!(["get_property", "volume"]))?.as_f64().unwrap_or(80.0),
+                    buffering: conn.request(json!(["get_property", "paused-for-cache"]))?.as_bool().unwrap_or(false),
+                })
+            })();
+            match polled {
+                Ok(s) => *self.status.lock().unwrap() = s,
+                Err(_) => return End::Stop,
             }
+
+            for event in std::mem::take(&mut conn.events) {
+                match playback.on_event(&event) {
+                    Next::Wait => {}
+                    Next::Load(url) => {
+                        if conn.command(json!(["loadfile", url])).is_err() {
+                            return End::Stop;
+                        }
+                    }
+                    Next::Quit(code) => {
+                        let _ = conn.request(json!(["quit", code]));
+                        return End::Quit;
+                    }
+                }
+            }
+            self.notify();
         }
-        ctx.request_repaint();
-        std::thread::sleep(POLL_EVERY);
     }
 }
 
 struct Ipc<S> {
     reader: BufReader<S>,
     next_id: u64,
+    events: Vec<Value>,
 }
 
 impl<S: io::Read + io::Write> Ipc<S> {
+    fn new(stream: S) -> Self {
+        Self { reader: BufReader::new(stream), next_id: 0, events: Vec::new() }
+    }
+
     fn request(&mut self, command: Value) -> io::Result<Value> {
+        Ok(self.reply(command)?.get("data").cloned().unwrap_or(Value::Null))
+    }
+
+    /// Fails when mpv rejects the command, unlike `request`, where errors such as an unavailable property are normal.
+    fn command(&mut self, command: Value) -> io::Result<()> {
+        match self.reply(command)?.get("error").and_then(Value::as_str) {
+            Some("success") => Ok(()),
+            error => Err(io::Error::other(format!("mpv rejected the command: {}", error.unwrap_or("no error field")))),
+        }
+    }
+
+    fn reply(&mut self, command: Value) -> io::Result<Value> {
         self.next_id += 1;
         let id = self.next_id;
         let stream = self.reader.get_mut();
@@ -303,8 +454,10 @@ impl<S: io::Read + io::Write> Ipc<S> {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
             let Ok(reply) = serde_json::from_str::<Value>(&line) else { continue };
-            if reply.get("request_id").and_then(Value::as_u64) == Some(id) {
-                return Ok(reply.get("data").cloned().unwrap_or(Value::Null));
+            if reply.get("event").is_some() {
+                self.events.push(reply);
+            } else if reply.get("request_id").and_then(Value::as_u64) == Some(id) {
+                return Ok(reply);
             }
         }
     }
@@ -345,18 +498,19 @@ mod tests {
     }
 
     #[test]
-    fn ipc_request_skips_events_and_other_replies() {
+    fn ipc_request_keeps_events_and_skips_other_replies() {
         let fake = FakeMpv::replying(&[
             r#"{"event":"playback-restart"}"#,
             "not json",
             r#"{"data":1.0,"request_id":7,"error":"success"}"#,
             r#"{"data":42.5,"request_id":1,"error":"success"}"#,
         ]);
-        let mut ipc = Ipc { reader: BufReader::new(fake), next_id: 0 };
+        let mut ipc = Ipc::new(fake);
 
         let data = ipc.request(json!(["get_property", "volume"])).unwrap();
 
         assert_eq!(data, json!(42.5));
+        assert_eq!(ipc.events, [json!({"event": "playback-restart"})]);
         assert_eq!(
             String::from_utf8(ipc.reader.get_ref().sent.clone()).unwrap(),
             "{\"command\":[\"get_property\",\"volume\"],\"request_id\":1}\n"
@@ -365,32 +519,76 @@ mod tests {
 
     #[test]
     fn ipc_request_treats_missing_data_as_null() {
-        let fake = FakeMpv::replying(&[r#"{"request_id":1,"error":"property unavailable"}"#]);
-        let mut ipc = Ipc { reader: BufReader::new(fake), next_id: 0 };
+        let mut ipc = Ipc::new(FakeMpv::replying(&[r#"{"request_id":1,"error":"property unavailable"}"#]));
         assert_eq!(ipc.request(json!(["get_property", "time-pos"])).unwrap(), Value::Null);
     }
 
     #[test]
     fn ipc_request_fails_when_mpv_goes_away() {
-        let mut ipc = Ipc { reader: BufReader::new(FakeMpv::replying(&[])), next_id: 0 };
+        let mut ipc = Ipc::new(FakeMpv::replying(&[]));
         let err = ipc.request(json!(["cycle", "pause"])).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
     }
 
     #[test]
+    fn ipc_command_fails_when_mpv_rejects_it() {
+        let mut ipc = Ipc::new(FakeMpv::replying(&[
+            r#"{"request_id":1,"error":"success"}"#,
+            r#"{"request_id":2,"error":"invalid parameter"}"#,
+        ]));
+        assert!(ipc.command(json!(["loadfile", "https://a"])).is_ok());
+        let err = ipc.command(json!(["loadfile", 3])).unwrap_err();
+        assert_eq!(err.to_string(), "mpv rejected the command: invalid parameter");
+    }
+
+    fn event(name: &str, reason: Option<&str>) -> Value {
+        match reason {
+            Some(reason) => json!({ "event": name, "reason": reason }),
+            None => json!({ "event": name }),
+        }
+    }
+
+    #[test]
+    fn direct_stream_plays_to_the_end() {
+        let mut playback = Playback { fallback: Some("watch".into()) };
+        assert_eq!(playback.on_event(&event("start-file", None)), Next::Wait);
+        assert_eq!(playback.on_event(&event("file-loaded", None)), Next::Wait);
+        assert_eq!(playback.on_event(&event("end-file", Some("eof"))), Next::Quit(PLAYED));
+    }
+
+    #[test]
+    fn direct_stream_that_fails_to_load_falls_back_once() {
+        let mut playback = Playback { fallback: Some("watch".into()) };
+        assert_eq!(playback.on_event(&event("end-file", Some("error"))), Next::Load("watch".into()));
+        assert_eq!(playback.on_event(&event("file-loaded", None)), Next::Wait);
+        assert_eq!(playback.on_event(&event("end-file", Some("eof"))), Next::Quit(PLAYED));
+    }
+
+    #[test]
+    fn errors_after_loading_or_without_a_fallback_end_playback() {
+        let mut playback = Playback { fallback: Some("watch".into()) };
+        assert_eq!(playback.on_event(&event("file-loaded", None)), Next::Wait);
+        assert_eq!(playback.on_event(&event("end-file", Some("error"))), Next::Quit(FAILED));
+
+        let mut playback = Playback { fallback: None };
+        assert_eq!(playback.on_event(&event("end-file", Some("stop"))), Next::Wait);
+        assert_eq!(playback.on_event(&event("end-file", Some("error"))), Next::Quit(FAILED));
+    }
+
+    #[test]
     fn mpv_is_launched_audio_only() {
-        let args =
-            mpv_args("https://youtu.be/x", "PIPE", 80.0, false, Some("--script-opts=ytdl_hook-ytdl_path=Y".into()));
+        let args = mpv_args("PIPE", 80.0, false, Some("--script-opts-append=ytdl_hook-ytdl_path=Y".into()));
         assert_eq!(
             args,
             [
-                "https://youtu.be/x",
                 "--no-video",
                 "--sid=no",
                 "--force-window=no",
-                "--idle=no",
+                "--idle=yes",
                 "--no-terminal",
                 "--ytdl-format=bestaudio/best",
+                "--script-opts-append=ytdl_hook-exclude=googlevideo",
+                "--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,default",
                 "--network-timeout=10",
                 "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
                 "--stream-lavf-o-append=request_size=10485760",
@@ -398,16 +596,16 @@ mod tests {
                 "--cache-pause-wait=3",
                 "--input-ipc-server=PIPE",
                 "--volume=80",
-                "--script-opts=ytdl_hook-ytdl_path=Y",
+                "--script-opts-append=ytdl_hook-ytdl_path=Y",
             ]
         );
-        assert_eq!(mpv_args("u", "p", 35.5, false, None).last().unwrap(), "--volume=35.5");
+        assert_eq!(mpv_args("p", 35.5, false, None).last().unwrap(), "--volume=35.5");
     }
 
     #[test]
     fn preloads_start_paused_with_a_small_buffer() {
-        let plain = mpv_args("u", "p", 35.5, false, None);
-        let args = mpv_args("u", "p", 35.5, true, Some("HOOK".into()));
+        let plain = mpv_args("p", 35.5, false, None);
+        let args = mpv_args("p", 35.5, true, Some("HOOK".into()));
         assert_eq!(args[..plain.len()], plain);
         assert_eq!(args[plain.len()..], ["--pause", "--demuxer-max-bytes=16MiB", "HOOK"]);
     }

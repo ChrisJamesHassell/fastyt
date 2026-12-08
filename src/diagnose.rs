@@ -89,8 +89,17 @@ pub fn run(target: Option<&str>) -> String {
         },
     };
 
-    r.section("Audio stream lookup (yt-dlp)");
-    let stream = match resolve_stream(&tools, &url) {
+    r.section("Direct stream lookup (tried first)");
+    let started = Instant::now();
+    let direct = yt::video_id(&url).ok_or_else(|| "not a YouTube video link".to_owned()).and_then(yt::stream_url);
+    let elapsed = started.elapsed().as_millis();
+    r.line(match &direct {
+        Ok(_) => format!("found in {elapsed} ms"),
+        Err(e) => format!("FAILED after {elapsed} ms: {e}. Playback falls back to yt-dlp, which is slower."),
+    });
+
+    r.section("Audio stream lookup (yt-dlp fallback)");
+    let ytdlp_stream = match resolve_stream(&tools, &url) {
         Ok((stream, elapsed)) => {
             r.line(format!(
                 "found in {} ms: format {} ({}, {}), {}",
@@ -108,8 +117,12 @@ pub fn run(target: Option<&str>) -> String {
         }
     };
 
+    let (source, stream) = match direct {
+        Ok(url) => ("direct", Some(Stream { url, ..Default::default() })),
+        Err(_) => ("yt-dlp", ytdlp_stream),
+    };
     if let Some(stream) = &stream {
-        r.section("Download speed (first 8 MB of the stream)");
+        r.section(&format!("Download speed (first 8 MB of the {source} stream)"));
         match measure_download(stream) {
             Ok(sample) => {
                 let rate = sample.bytes as f64 / sample.elapsed.as_secs_f64();
@@ -171,6 +184,7 @@ fn pick_long_video(videos: &[Video]) -> Option<&Video> {
     videos.iter().find(|v| !v.is_live() && v.duration.is_some_and(|d| d >= LONG_VIDEO_SECS)).or(videos.first())
 }
 
+#[derive(Default)]
 struct Stream {
     url: String,
     headers: Vec<(String, String)>,
@@ -183,7 +197,17 @@ struct Stream {
 fn resolve_stream(tools: &Tools, url: &str) -> Result<(Stream, Duration), String> {
     let ytdlp = tools.ytdlp.as_ref().ok_or("yt-dlp isn't installed")?;
     let mut cmd = Command::new(ytdlp);
-    cmd.args(["-J", "--no-playlist", "--no-warnings", "-f", "bestaudio/best", url]);
+    cmd.args([
+        "-J",
+        "--no-playlist",
+        "--no-warnings",
+        "-f",
+        "bestaudio/best",
+        "--extractor-args",
+        yt::YTDLP_CLIENTS,
+        "--",
+        url,
+    ]);
     yt::prepare_child(&mut cmd);
     let started = Instant::now();
     let out = cmd.output().map_err(|e| format!("couldn't run yt-dlp: {e}"))?;

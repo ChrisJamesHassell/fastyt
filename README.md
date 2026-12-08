@@ -78,8 +78,8 @@ Playlists are saved to `playlists.json` after every change, in `~/Library/Applic
 
 - **Search** calls YouTube's web search endpoint directly over HTTPS and falls back to `yt-dlp` if that fails.
 - **Playback** runs mpv in the background with video disabled. fast.yt controls it over mpv's [JSON IPC](https://mpv.io/manual/stable/#json-ipc) (a named pipe on Windows, a Unix socket on macOS) for pause, seek and volume, and to detect when a track ends.
-- mpv uses yt-dlp to resolve the audio stream, and downloads it in 10 MB requests because YouTube throttles larger ones.
-- YouTube holds back new streams for a few seconds, so fast.yt loads the song most likely to play next in a paused mpv: the next song in the queue, or before anything plays, the first search result or the first song of the open playlist. Skips and autoplay then start almost instantly.
+- **Streams** are looked up directly from YouTube the way its Apple Vision Pro app does, because those streams start right away (the clients yt-dlp prefers are held back for 5–15 seconds). A song starts about 2 seconds after you click. If the direct lookup fails for a video, mpv falls back to yt-dlp, which is slower but handles more cases. Audio is downloaded in 10 MB requests because YouTube throttles larger ones.
+- **Prefetch:** fast.yt loads the song most likely to play next in a paused mpv: the next song in the queue, or before anything plays, the first search result or the first song of the open playlist. Those start almost instantly.
 
 [deno](https://deno.com) is optional but recommended: yt-dlp uses it to answer YouTube's download challenges, and without it YouTube may throttle playback.
 
