@@ -244,7 +244,9 @@ struct Sample {
 
 fn measure_download(stream: &Stream) -> Result<Sample, String> {
     let agent = yt::agent(RootCerts::PlatformVerifier, SPEED_SAMPLE_LIMIT + Duration::from_secs(10));
-    let mut request = agent.get(&stream.url).header("Range", format!("bytes=0-{}", SPEED_SAMPLE_BYTES - 1));
+    // YouTube ignores a Range header from this client and sends (and throttles) the whole file;
+    // its own `range` parameter works.
+    let mut request = agent.get(&stream.url).query("range", format!("0-{}", SPEED_SAMPLE_BYTES - 1));
     for (key, value) in &stream.headers {
         request = request.header(key, value);
     }

@@ -211,14 +211,15 @@ impl Player {
 /// Network settings for flaky or filtered connections (e.g. corporate proxies): drop a stalled
 /// connection after 10 s instead of mpv's default 60 s, reconnect automatically, and refill a few
 /// seconds of buffer after a stall so playback doesn't stutter on and off.
-const NETWORK_ARGS: [&str; 5] = [
+const NETWORK_ARGS: [&str; 4] = [
     "--network-timeout=10",
     "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
-    // YouTube throttles any single request over 10 MiB to ~11 KB/s, below the audio bitrate.
-    "--stream-lavf-o-append=request_size=10485760",
     "--cache=yes",
     "--cache-pause-wait=3",
 ];
+
+// YouTube throttles any single request over 10 MiB to ~11-16 KB/s, below the audio bitrate.
+const MAX_REQUEST: u64 = 10 * 1024 * 1024;
 
 fn mpv_args(pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<String>) -> Vec<String> {
     let mut args: Vec<String> = [
@@ -236,6 +237,7 @@ fn mpv_args(pipe: &str, volume: f64, paused: bool, ytdl_hook: Option<String>) ->
     .into();
     args.push(format!("--ytdl-raw-options-append=extractor-args={}", yt::YTDLP_CLIENTS));
     args.extend(NETWORK_ARGS.map(str::to_owned));
+    args.push(format!("--stream-lavf-o-append=request_size={MAX_REQUEST}"));
     args.push(format!("--input-ipc-server={pipe}"));
     args.push(format!("--volume={volume}"));
     if paused {
@@ -363,6 +365,9 @@ impl Worker {
             }
         };
         let mut conn = Ipc::new(stream);
+        // mpv 0.42+ downloads with libcurl, which ignores `request_size`. Set over IPC because older
+        // mpv refuses to start on an unknown option but only rejects an unknown property.
+        let _ = conn.request(json!(["set_property", "curl-max-request-size", MAX_REQUEST]));
         if conn.command(json!(["loadfile", initial])).is_err() {
             return End::Stop;
         }
@@ -591,9 +596,9 @@ mod tests {
                 "--ytdl-raw-options-append=extractor-args=youtube:player_client=visionos,default",
                 "--network-timeout=10",
                 "--stream-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5",
-                "--stream-lavf-o-append=request_size=10485760",
                 "--cache=yes",
                 "--cache-pause-wait=3",
+                "--stream-lavf-o-append=request_size=10485760",
                 "--input-ipc-server=PIPE",
                 "--volume=80",
                 "--script-opts-append=ytdl_hook-ytdl_path=Y",
