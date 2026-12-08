@@ -72,6 +72,7 @@ enum View {
     Playlist(usize),
 }
 
+#[derive(Debug, PartialEq)]
 enum AddTarget {
     Existing(usize),
     New(String),
@@ -114,6 +115,10 @@ struct App {
 impl App {
     fn new() -> Self {
         let (library, load_error) = Library::open();
+        Self::with_library(library, load_error)
+    }
+
+    fn with_library(library: Library, load_error: Option<String>) -> Self {
         Self {
             tools: Tools::discover(),
             query: String::new(),
@@ -1180,12 +1185,15 @@ fn add_menu(ui: &mut Ui, playlists: &[Playlist], new_name: &mut String) -> Optio
         ui.separator();
     }
     let edit = ui.add(egui::TextEdit::singleline(new_name).hint_text("New playlist name").desired_width(f32::INFINITY));
-    if playlists.is_empty() && !edit.has_focus() {
-        edit.request_focus();
-    }
-    if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) && !new_name.trim().is_empty() {
-        target = Some(AddTarget::New(new_name.trim().to_owned()));
+    let entered = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+    let name = new_name.trim();
+    let create = ui.add_enabled(!name.is_empty(), egui::Button::new("Create playlist")).clicked();
+    if (entered || create) && !name.is_empty() {
+        target = Some(AddTarget::New(name.to_owned()));
         new_name.clear();
+    } else if playlists.is_empty() && !edit.has_focus() {
+        // After the Enter check: `lost_focus` is computed live, so refocusing first would hide the Enter.
+        edit.request_focus();
     }
     if target.is_some() {
         ui.close();
@@ -1518,7 +1526,62 @@ fn attach_parent_console() {}
 
 #[cfg(test)]
 mod tests {
-    use super::{Video, fmt_time, follow_playlist};
+    use super::{AddTarget, App, Library, Playlist, Video, add_menu, fmt_time, follow_playlist, theme};
+    use eframe::egui::{self, Event, Key, Modifiers, RawInput};
+
+    fn key(key: Key) -> Event {
+        Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }
+    }
+
+    fn add_menu_frame(ctx: &egui::Context, name: &mut String, events: Vec<Event>) -> Option<AddTarget> {
+        let mut target = None;
+        let _ = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| target = add_menu(ui, &[], name));
+        target
+    }
+
+    #[test]
+    fn renaming_keeps_focus_through_the_click_that_started_it() {
+        let mut library = Library::default();
+        library.playlists.push(Playlist { name: "Mix".into(), videos: Vec::new() });
+        let mut app = App::with_library(library, None);
+        app.open_playlist(0);
+        app.start_rename("Mix".into());
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut frame = |events: Vec<Event>| {
+            let _ = ctx.run_ui(RawInput { events, ..Default::default() }, |ui| app.playlist_view(ui, 0));
+        };
+        let elsewhere = egui::pos2(5000.0, 5000.0);
+        let press = |pressed| Event::PointerButton {
+            pos: elsewhere,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(elsewhere), press(true), press(false)]);
+        frame(vec![Event::Text(" tape".into())]);
+        frame(vec![key(Key::Enter)]);
+
+        assert_eq!(app.library.playlists[0].name, "Mix tape");
+        assert_eq!(app.renaming, None);
+    }
+
+    #[test]
+    fn add_menu_creates_the_first_playlist_on_enter() {
+        let ctx = egui::Context::default();
+        let mut name = String::new();
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![]), None);
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![Event::Text("  ".into())]), None);
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![key(Key::Enter)]), None);
+        assert_eq!(name, "  ");
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![]), None);
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![key(Key::Backspace), key(Key::Backspace)]), None);
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![Event::Text("Road trip".into())]), None);
+        assert_eq!(name, "Road trip");
+        assert_eq!(add_menu_frame(&ctx, &mut name, vec![key(Key::Enter)]), Some(AddTarget::New("Road trip".into())));
+        assert_eq!(name, "");
+    }
 
     fn videos(ids: &str) -> Vec<Video> {
         ids.chars().map(|id| Video { id: id.to_string(), ..Default::default() }).collect()
